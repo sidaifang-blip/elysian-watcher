@@ -72,6 +72,7 @@ jobs:
       - name: 循环检查邀请码
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
           # 配置一个用于提交的机器人身份。
           git config user.name "github-actions[bot]"
