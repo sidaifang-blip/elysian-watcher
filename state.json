@@ -3,9 +3,32 @@
     "elysianhorizon": {
       "guild_id": "1291925535324110879",
       "guild_name": "旅程ΟΡΙΖΟΝΤΑΣ",
+      "available": true,
       "wechat_member_count": 169514,
       "discord_member_count": 169514,
-      "presence_count": 6515
+      "presence_count": 6515,
+      "discord_open_pending": false,
+      "wechat_open_pending": false
+    },
+    "puppyboo": {
+      "guild_id": null,
+      "guild_name": null,
+      "available": false,
+      "wechat_member_count": null,
+      "discord_member_count": null,
+      "presence_count": null,
+      "discord_open_pending": false,
+      "wechat_open_pending": false
+    },
+    "TvenmeVWKd": {
+      "guild_id": null,
+      "guild_name": null,
+      "available": false,
+      "wechat_member_count": null,
+      "discord_member_count": null,
+      "presence_count": null,
+      "discord_open_pending": false,
+      "wechat_open_pending": false
     }
   },
   "last_member_notify_at": null,
