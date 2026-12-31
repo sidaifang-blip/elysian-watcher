@@ -1,7 +1,13 @@
 {
-  "notified_member_count": 169515,
-  "discord_member_count": 169515,
-  "notified_presence_count": 6437,
+  "invites": {
+    "elysianhorizon": {
+      "guild_id": "1291925535324110879",
+      "guild_name": "旅程ΟΡΙΖΟΝΤΑΣ",
+      "wechat_member_count": 169514,
+      "discord_member_count": 169514,
+      "presence_count": 6515
+    }
+  },
   "last_member_notify_at": null,
   "last_heartbeat": "2026-12-30T09:03:27.439394+00:00",
   "notify_day": null,
