@@ -1,31 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Elysian Horizon Discord 邀请码监控脚本
-=====================================
+Elysian Horizon Discord 邀请码人数监控脚本
+==========================================
 
-这个脚本会定期检查指定的 Discord 邀请码（默认是 ``elysianhorizon``）当前
-是处于「开放」还是「暂停」状态，同时记录服务器的总人数 / 在线人数，并在
-需要时通过 Server酱（Server Chan）向你的微信推送通知。
+这个脚本会定期查询 Discord 邀请码对应服务器的总人数，只在【总人数增加】时
+通过 Server酱（Server Chan）向微信推送通知，用来判断邀请是不是真的开放了。
+
+为什么只看人数增加？
+    Discord 邀请接口里的 guild.features / INVITES_DISABLED 并不可靠：
+    管理员把「关闭邀请」改成「暂停邀请」时，接口就可能不再返回 INVITES_DISABLED，
+    看起来像「开放」，但实际上仍然没人能加入，按状态推送只会误报。
+    真正可靠的信号是服务器总人数（approximate_member_count）：
+    - 总人数增加 -> 真的有人进来了，邀请确实开放 -> 发通知；
+    - 总人数减少 -> 有人被踢/退出，不代表开放 -> 不通知，只更新基线；
+    - 在线人数只在通知正文里展示，不触发通知。
 
 通知规则：
-- 邀请从「暂停」变为「开放」     -> 「🚨 Elysian Horizon开放了！」+ 纯链接通知
-- 仍然开放且已满提醒间隔         -> 「⚠️ Elysian Horizon仍然开放中」
-- 总人数 / 在线人数有变化         -> 「📊 Elysian 人数变化」（默认最多每 12 小时一条）
-- 每隔 HEARTBEAT_INTERVAL_HOURS   -> 「✅ Elysian 监控正常运行中」心跳
+- 总人数增加                     -> 「📈 Elysian 人数增加了 +N」
+- 每隔 HEARTBEAT_INTERVAL_HOURS  -> 「✅ Elysian 监控正常运行中」心跳
 
 关于 Server酱 的每日额度：
-    Server酱免费版每天最多成功发送 5 条消息。为了避免额度被日常提醒用光、
-    导致真正重要的「开放了」通知发不出去，脚本内置了一个每日额度控制：
-    - 邀请暂停时，预留 OPEN_ALERT_RESERVE 条额度给「开放了 + 纯链接」通知；
-    - 人数变化通知默认最多每 12 小时发一条（期间的变化会合并成一条）；
-    - 额度不足或发送失败时，通知不会丢失，下次检查会自动补发（状态里会
-      保留「尚未通知」的标记）。
+    Server酱免费版每天最多成功发送 5 条消息。脚本会记录当天已成功发送的条数，
+    人数增加通知优先发送，心跳用剩余额度；发送失败或额度不足时基线不会更新，
+    下次检查会把期间的变化合并后再通知（不会丢失）。
 
 这个脚本被设计为在 GitHub Actions 里每 10 分钟运行一次。因为 GitHub Actions
 的运行环境是「一次性」的（每次跑完就销毁），所以我们把状态保存到仓库里的
-state.json 文件中，并在 workflow 里把它提交（commit）回仓库，这样下一次运行
-时就能读到上一次的状态了。
+state.json 文件中，并自动提交（commit）回仓库，这样下一次运行时就能读到上一次
+的状态了。
 """
 
 import json
@@ -51,24 +54,17 @@ SERVERCHAN_SENDKEY = os.environ.get("SERVERCHAN_SENDKEY", "")
 # 保存状态的文件名。
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 
-# 「仍然开放」提醒的间隔（分钟）。默认 720 分钟（12 小时），配合 Server酱
-# 免费版每天 5 条的额度；开放后每隔这么久再提醒一次，直到关闭为止。
-REMIND_AFTER_MINUTES = int(os.environ.get("REMIND_AFTER_MINUTES", "720"))
-
 # 「心跳」通知的间隔（小时）。每隔这么久发一条「监控正常运行中」的微信，
-# 让你即使状态没变化也能确认脚本还活着。设为 0 可关闭心跳。
+# 让你即使没有人数变化也能确认脚本还活着。设为 0 可关闭心跳。
 HEARTBEAT_INTERVAL_HOURS = float(os.environ.get("HEARTBEAT_INTERVAL_HOURS", "24"))
 
 # 每天最多成功发送多少条通知。Server酱免费版限制为 5 条/天；设为 0 表示不限制。
 DAILY_NOTIFY_LIMIT = int(os.environ.get("DAILY_NOTIFY_LIMIT", "5"))
 
-# 邀请暂停时，为「开放了 + 纯链接」两条通知预留的额度（条）。
-OPEN_ALERT_RESERVE = int(os.environ.get("OPEN_ALERT_RESERVE", "2"))
-
-# 人数变化通知的最小间隔（分钟）。默认 720 分钟（12 小时）：期间人数再怎么变，
-# 都会合并成一条「从 A 变成 B」的通知，不会把每天 5 条的额度瞬间用光。
-# 设为 0 表示只要人数有变化就尝试通知（会受 DAILY_NOTIFY_LIMIT 限制）。
-MEMBER_NOTIFY_INTERVAL_MINUTES = int(os.environ.get("MEMBER_NOTIFY_INTERVAL_MINUTES", "720"))
+# 两次「人数增加」通知之间的最小间隔（分钟）。默认 0：只要检测到总人数增加就尝试通知
+# （实际仍受 DAILY_NOTIFY_LIMIT 限制，免费版每天最多成功发 5 条）。
+# 如果不想短时间内连续收到多条，可以设成例如 60（至少间隔 1 小时，期间增加量会合并）。
+MEMBER_NOTIFY_INTERVAL_MINUTES = int(os.environ.get("MEMBER_NOTIFY_INTERVAL_MINUTES", "0"))
 
 # 心跳 / 人数通知里的时间按北京时间显示（Server酱 的每日额度也是按北京时间重置）。
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -94,18 +90,12 @@ REQUEST_HEADERS = {
 def default_state():
     """返回一份初始状态（也用于兼容旧版本 state.json 里缺失的字段）。"""
     return {
-        "status": "paused",              # "paused"（暂停）或 "open"（开放）
-        "open_since": None,              # 最近一次变为开放的时间
-        "notified_open": False,          # 是否已经发出「开放了」通知
-        "last_remind_at": None,          # 上次发送「仍然开放」提醒的时间
-        "last_heartbeat": None,          # 上次发送心跳通知的时间
-        # ---- 以下为人数监控相关字段 ----
-        "notified_member_count": None,   # 上次通知（或初始基线）里的总人数
-        "notified_presence_count": None,  # 上次通知（或初始基线）里的在线人数
-        "last_member_notify_at": None,   # 上次发送人数变化通知的时间
-        "pending_open_link": False,      # 「开放了」之后附带的纯链接通知是否还没发出
-        "notify_day": None,              # 额度统计对应的北京时间日期 YYYY-MM-DD
-        "notify_day_sent": 0,            # 当天已成功发送的通知条数
+        "notified_member_count": None,    # 上次确认/通知过的总人数基线（判断人数增加的依据）
+        "notified_presence_count": None,  # 上次确认/通知时的在线人数（仅展示用，不触发通知）
+        "last_member_notify_at": None,    # 上次发送「人数增加」通知的时间
+        "last_heartbeat": None,           # 上次发送心跳通知的时间
+        "notify_day": None,               # 额度统计对应的北京时间日期 YYYY-MM-DD
+        "notify_day_sent": 0,             # 当天已成功发送的通知条数
     }
 
 
@@ -129,9 +119,10 @@ def load_state():
         print(f"[警告] 读取 {STATE_FILE} 失败（{e}），本次使用默认状态继续。")
         return state
 
-    state.update(loaded)
-    if state.get("status") not in ("open", "paused"):
-        state["status"] = "paused"
+    # 只保留当前版本用到的字段，旧版本遗留的 status / open_since 等字段自动丢弃。
+    for key in state:
+        if key in loaded:
+            state[key] = loaded[key]
     return state
 
 
@@ -278,24 +269,20 @@ def finish(state):
 # ---------------------------------------------------------------------------
 
 def fetch_invite():
-    """查询 Discord 邀请码当前状态和服务器人数。
+    """查询 Discord 邀请码接口，拿到服务器总人数 / 在线人数。
 
     返回一个字典：
         {
-            "status": "open" / "paused" / "unknown",
+            "status": "open" / "paused" / "unknown",  # 仅用于日志，不用于通知判断
             "member_count": int 或 None,    # approximate_member_count 总人数
             "presence_count": int 或 None,  # approximate_presence_count 在线人数
         }
 
-    判断逻辑（重点）：
-        - Discord 在暂停邀请（Pause Invites）时，接口**仍然返回 HTTP 200** 并带有
-          完整的服务器数据，所以**不能只看状态码**！真正的暂停标志是
-          guild.features 数组里是否包含 "INVITES_DISABLED"。
-        - HTTP 200 且没有 INVITES_DISABLED  -> open（开放）
-        - HTTP 200 且含有 INVITES_DISABLED  -> paused（暂停）
-        - HTTP 404 / 410（邀请失效）        -> paused（暂停）
+    说明：
+        - 通知判断只看 member_count 是否增加；status（features 里有没有
+          INVITES_DISABLED）仅打印日志参考，不再用于触发任何推送。
+        - HTTP 404 / 410（邀请失效）        -> paused，人数返回 None，本轮跳过人数判断
         - 网络异常、429、5xx 等临时故障     -> unknown（保持原状态，本轮跳过）
-          这样一次网络抖动不会被误判成「暂停」，避免下一次检查重复发送开放通知。
     """
     empty = {"status": "unknown", "member_count": None, "presence_count": None}
     try:
@@ -338,14 +325,10 @@ def fetch_invite():
     else:
         print("[警告] 响应里没有 approximate_member_count，无法获取人数。")
 
-    # 关键：检查服务器是否开启了「暂停邀请」。
+    # features 里是否含 INVITES_DISABLED 只打印日志参考，不用于通知判断。
     features = data.get("guild", {}).get("features", []) or []
-    if "INVITES_DISABLED" in features:
-        print("[查询] 检测到 INVITES_DISABLED -> 邀请已暂停(paused)")
-        status = "paused"
-    else:
-        print("[查询] 邀请有效且未暂停 -> 开放(open)")
-        status = "open"
+    status = "paused" if "INVITES_DISABLED" in features else "open"
+    print(f"[查询] 接口 features 状态: {status}（仅供参考，通知只看总人数是否增加）")
 
     return {"status": status, "member_count": member_count, "presence_count": presence_count}
 
@@ -394,10 +377,6 @@ def send_notification(title, content=""):
 # 文案格式化小工具。
 # ---------------------------------------------------------------------------
 
-def status_cn(status):
-    return "开放中 ✅" if status == "open" else "暂停中 ⏸️"
-
-
 def counts_line(member_count, presence_count):
     parts = []
     if member_count is not None:
@@ -405,22 +384,6 @@ def counts_line(member_count, presence_count):
     if presence_count is not None:
         parts.append(f"在线 {presence_count:,}")
     return " / ".join(parts) if parts else "暂时获取不到"
-
-
-def format_change(old, new):
-    """把人数变化格式化成 '+14' / '-3' / '无变化'。"""
-    if old is None or new is None:
-        return "未知"
-    diff = new - old
-    if diff == 0:
-        return "无变化"
-    return f"{diff:+,}"
-
-
-def format_interval(minutes):
-    if minutes > 0 and minutes % 60 == 0:
-        return f"每 {minutes // 60} 小时"
-    return f"每 {minutes} 分钟"
 
 
 # ---------------------------------------------------------------------------
@@ -436,48 +399,17 @@ def main():
     state = load_state()
     print(f"[状态] 读取到旧状态: {state}")
 
-    # 2. 查询当前状态和人数。
+    # 2. 查询服务器人数。
     info = fetch_invite()
     if info["status"] == "unknown":
         print("[判断] 本轮查询失败（网络或 Discord 临时故障），保持原状态不变，下次检查再试。")
         return
 
-    current_status = info["status"]
     member_count = info["member_count"]
     presence_count = info["presence_count"]
 
-    # 3. 第一次运行（或从旧版本升级）时，先把当前人数记为基线，不发通知，
-    #    否则一升级就会立刻收到一条「从空变成 16 万」的误报。
-    if state.get("notified_member_count") is None and member_count is not None:
-        state["notified_member_count"] = member_count
-        state["notified_presence_count"] = presence_count
-        state["last_member_notify_at"] = None
-        print(f"[人数] 首次记录人数基线：{counts_line(member_count, presence_count)}（不发送通知）")
-
-    # 4. 更新邀请状态（只改状态字段；通知是否发送成功由下面的步骤单独记录）。
-    if current_status == "open":
-        if state["status"] != "open":
-            print("[判断] 状态变化：暂停 -> 开放，排队发送首次开放通知。")
-            state["status"] = "open"
-            state["open_since"] = now.isoformat()
-            state["notified_open"] = False
-            state["last_remind_at"] = None
-            state["pending_open_link"] = False
-    else:
-        if state["status"] != "paused":
-            print("[判断] 状态变化：开放 -> 暂停，重置状态。")
-        else:
-            print("[判断] 仍然暂停。")
-        state["status"] = "paused"
-        state["open_since"] = None
-        state["notified_open"] = False
-        state["last_remind_at"] = None
-        state["pending_open_link"] = False
-
-    # 5. 准备发送通知。当天额度按北京时间计算；Server酱免费版每天 5 条。
+    # 3. 每日额度控制（按北京时间日期计算；Server酱免费版每天最多成功发送 5 条）。
     today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
-    # 邀请暂停时，给「开放了 + 纯链接」预留额度；已经开放时就不需要预留了。
-    reserve = 0 if current_status == "open" else max(0, OPEN_ALERT_RESERVE)
 
     def sent_today():
         if state.get("notify_day") != today:
@@ -487,19 +419,10 @@ def main():
         except (TypeError, ValueError):
             return 0
 
-    def remaining():
-        if DAILY_NOTIFY_LIMIT <= 0:
-            return 10 ** 9  # 不限制
-        return max(0, DAILY_NOTIFY_LIMIT - sent_today())
-
-    def send_with_budget(title, content="", allow_reserved=False):
-        """在当天额度内发送一条通知。额度不足或发送失败都返回 False。"""
-        need = 1 if allow_reserved else 1 + reserve
-        if remaining() < need:
-            print(
-                f"[额度] 今日额度不足（已发 {sent_today()}/{DAILY_NOTIFY_LIMIT}，"
-                f"需保留 {reserve} 条给开放提醒），暂缓发送: {title}"
-            )
+    def send_with_budget(title, content=""):
+        """在当天额度内发送一条通知；额度不足或发送失败都返回 False。"""
+        if DAILY_NOTIFY_LIMIT > 0 and sent_today() >= DAILY_NOTIFY_LIMIT:
+            print(f"[额度] 今日额度已用完（{sent_today()}/{DAILY_NOTIFY_LIMIT}），暂缓发送: {title}")
             return False
         ok = send_notification(title, content)
         if ok:
@@ -510,38 +433,30 @@ def main():
             print(f"[额度] 今日已发送 {state['notify_day_sent']}/{DAILY_NOTIFY_LIMIT} 条。")
         return ok
 
-    # (a) 暂停 -> 开放的首次通知（优先级最高，可以使用预留额度）。
-    if current_status == "open" and not state.get("notified_open"):
-        if not send_with_budget(
-            "🚨 Elysian Horizon开放了！",
-            f"Discord 邀请码 `{INVITE_CODE}` 现在已经开放，赶紧加入！\n\n"
-            f"链接: https://discord.gg/{INVITE_CODE}\n\n"
-            f"当前人数：{counts_line(member_count, presence_count)}",
-            allow_reserved=True,
-        ):
-            finish(state)
-            return
-        state["notified_open"] = True
-        state["pending_open_link"] = True
-        state["last_remind_at"] = now.isoformat()
-
-    # (b) 紧接着单独发一条「纯链接」通知，标题就是链接本身，方便直接长按复制。
-    if current_status == "open" and state.get("pending_open_link"):
-        if not send_with_budget(f"https://discord.gg/{INVITE_CODE}", "", allow_reserved=True):
-            finish(state)
-            return
-        state["pending_open_link"] = False
-
-    # (c) 人数变化通知：总人数或在线人数与上次通知时的基线不同就触发。
-    #     受「最小间隔」和「每日额度」双重限制；没发出去之前基线不会变，
-    #     所以期间的所有变化会自动合并到下一次通知里。
+    # 4. 核心判断：只看【总人数】。
+    #    - 总人数增加 -> 真的有人加入了（邀请确实开放）-> 发通知；
+    #    - 总人数减少 -> 有人被踢/退出，不代表开放 -> 不通知，只更新基线；
+    #    - 在线人数变化不触发通知，只在通知正文里展示。
     old_member = state.get("notified_member_count")
-    old_presence = state.get("notified_presence_count")
-    count_changed = (
-        (member_count is not None and old_member is not None and member_count != old_member)
-        or (presence_count is not None and old_presence is not None and presence_count != old_presence)
-    )
-    if count_changed:
+
+    if member_count is None:
+        print("[人数] 本轮没有拿到总人数（邀请可能已失效），跳过人数判断。")
+    elif old_member is None:
+        # 第一次运行（或升级后第一次拿到人数）：只记录基线，不发通知。
+        state["notified_member_count"] = member_count
+        state["notified_presence_count"] = presence_count
+        state["last_member_notify_at"] = None
+        print(f"[人数] 首次记录人数基线：{counts_line(member_count, presence_count)}（不发送通知）")
+    elif member_count < old_member:
+        # 人数减少 = 被踢/退出，不推送，直接把基线更新为更小的值。
+        print(
+            f"[人数] 总人数减少：{old_member:,} → {member_count:,}（{member_count - old_member:+,}），"
+            "不发送通知，更新基线。"
+        )
+        state["notified_member_count"] = member_count
+        state["notified_presence_count"] = presence_count
+    elif member_count > old_member:
+        delta = member_count - old_member
         last_at = state.get("last_member_notify_at")
         elapsed_minutes = None
         if last_at:
@@ -556,60 +471,28 @@ def main():
         )
         if not cooldown_ok:
             print(
-                f"[人数] 人数有变化，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
+                f"[人数] 总人数增加了 +{delta:,}，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
                 f"（至少间隔 {MEMBER_NOTIFY_INTERVAL_MINUTES} 分钟），稍后合并通知。"
             )
         else:
-            lines = []
-            if member_count is not None:
-                if old_member is not None:
-                    lines.append(
-                        f"总人数：{old_member:,} → {member_count:,}（{format_change(old_member, member_count)}）"
-                    )
-                else:
-                    lines.append(f"总人数：{member_count:,}")
-            if presence_count is not None:
-                if old_presence is not None:
-                    lines.append(
-                        f"在线人数：{old_presence:,} → {presence_count:,}（{format_change(old_presence, presence_count)}）"
-                    )
-                else:
-                    lines.append(f"在线人数：{presence_count:,}")
-            lines.append(f"当前状态：{status_cn(current_status)}")
-            if elapsed_minutes is not None:
-                lines.append(f"距上次人数通知：约 {elapsed_minutes / 60.0:.1f} 小时")
-            lines.append(f"链接: https://discord.gg/{INVITE_CODE}")
-            if not send_with_budget("📊 Elysian 人数变化", "\n\n".join(lines)):
+            beijing_now = now.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
+            lines = [
+                f"总人数：{old_member:,} → {member_count:,}（+{delta:,}）📈",
+                f"在线人数：{presence_count:,}" if presence_count is not None else "在线人数：暂时获取不到",
+                f"检测时间：{beijing_now}（北京时间）",
+                f"链接: https://discord.gg/{INVITE_CODE}",
+            ]
+            if not send_with_budget(f"📈 Elysian 人数增加了 +{delta:,}", "\n\n".join(lines)):
                 finish(state)
                 return
-            if member_count is not None:
-                state["notified_member_count"] = member_count
-            if presence_count is not None:
-                state["notified_presence_count"] = presence_count
+            state["notified_member_count"] = member_count
+            state["notified_presence_count"] = presence_count
             state["last_member_notify_at"] = now.isoformat()
+    else:
+        print(f"[人数] 总人数没有变化（{member_count:,}），无需通知。")
 
-    # (d) 「仍然开放」提醒。
-    if current_status == "open" and state.get("notified_open"):
-        last_remind_at = state.get("last_remind_at") or state.get("open_since")
-        if last_remind_at:
-            try:
-                remind_elapsed = (now - datetime.fromisoformat(last_remind_at)).total_seconds() / 60.0
-            except ValueError:
-                remind_elapsed = REMIND_AFTER_MINUTES
-            print(f"[判断] 距离上次开放提醒约 {remind_elapsed:.1f} 分钟。")
-            if remind_elapsed >= REMIND_AFTER_MINUTES:
-                if not send_with_budget(
-                    "⚠️ Elysian Horizon仍然开放中",
-                    f"Discord 邀请码 `{INVITE_CODE}` 依然处于开放状态，可以加入！\n\n"
-                    f"（{format_interval(REMIND_AFTER_MINUTES)}提醒一次，直到关闭为止）\n\n"
-                    f"当前人数：{counts_line(member_count, presence_count)}\n\n"
-                    f"链接: https://discord.gg/{INVITE_CODE}",
-                ):
-                    finish(state)
-                    return
-                state["last_remind_at"] = now.isoformat()
-
-    # (e) 心跳：每隔 HEARTBEAT_INTERVAL_HOURS 小时发一条「监控正常」通知。
+    # 5. 心跳：每隔 HEARTBEAT_INTERVAL_HOURS 小时发一条「监控正常」通知，
+    #    优先级低于人数增加通知，只使用当天剩余的额度。
     if HEARTBEAT_INTERVAL_HOURS > 0:
         last_heartbeat = state.get("last_heartbeat")
         if last_heartbeat:
@@ -621,19 +504,18 @@ def main():
             hb_elapsed = HEARTBEAT_INTERVAL_HOURS  # 触发首次心跳
         if hb_elapsed >= HEARTBEAT_INTERVAL_HOURS:
             print("[心跳] 距上次心跳已满间隔，排队发送「监控正常」通知。")
-            if not send_with_budget(
-                "✅ Elysian 监控正常运行中",
-                f"脚本运行正常。当前邀请状态：**{status_cn(current_status)}**\n\n"
+            content = (
+                "脚本运行正常。\n\n"
                 f"当前人数：{counts_line(member_count, presence_count)}\n\n"
-                f"链接: https://discord.gg/{INVITE_CODE}\n\n"
                 f"（这是每 {HEARTBEAT_INTERVAL_HOURS:.0f} 小时一次的例行心跳，"
-                f"用于确认监控还活着，无需理会）",
-            ):
+                "用于确认监控还活着，无需理会）"
+            )
+            if not send_with_budget("✅ Elysian 监控正常运行中", content):
                 finish(state)
                 return
             state["last_heartbeat"] = now.isoformat()
 
-    # 6. 保存最新状态。
+    # 6. 保存最新状态（在 Actions 里会顺便提交并推送回仓库）。
     finish(state)
 
 
