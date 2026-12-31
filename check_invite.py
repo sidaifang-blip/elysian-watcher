@@ -25,9 +25,11 @@ Elysian Horizon Discord 邀请码人数监控脚本
 
 通知规则：
 - 任意一个邀请码对应服务器的总人数增加 -> 「📈 {邀请码} 人数增加了 +N」（两个渠道都发）
-- 每隔 HEARTBEAT_INTERVAL_HOURS        -> 「✅ Elysian 监控正常运行中」心跳（列出所有邀请码）
-- 总人数减少 / 只有在线人数变化 / 邀请接口状态变化 -> 都不通知
-- 某个邀请码失效（404/410）只跳过该邀请码，不影响其它邀请码；同一服务器的多个邀请码会按服务器 ID 去重，只通知一次。
+- 邀请码从不可用(404，关闭/失效) 重新变为可用(200) -> 「🔓 {邀请码} 邀请开放了！」（立刻通知，不受冷却间隔限制）
+- 每隔 HEARTBEAT_INTERVAL_HOURS        -> 「✅ Elysian 监控正常运行中」心跳（列出所有邀请码状态）
+- 总人数减少 / 只有在线人数变化 / 邀请接口的开放暂停状态变化 -> 都不通知
+- 某个邀请码当前不可用（404/410）只跳过它，仍会每轮继续查询，一旦恢复为 200 就立刻通知；
+  同一服务器的多个邀请码会按服务器 ID 去重，只通知一次。
 
 这个脚本被设计为在 GitHub Actions 里每 10 分钟运行一次。因为 GitHub Actions
 的运行环境是「一次性」的（每次跑完就销毁），所以我们把状态保存到仓库里的
@@ -109,9 +111,12 @@ def new_invite_entry():
     return {
         "guild_id": None,               # 所属服务器 ID（用于同一服务器多邀请码去重）
         "guild_name": None,             # 服务器名称
+        "available": None,              # None=从未查到有效；True=当前可用(200)；False=当前不可用(404/410)
         "wechat_member_count": None,    # 微信渠道：该邀请码对应服务器的总人数基线
         "discord_member_count": None,   # Discord 渠道：该邀请码对应服务器的总人数基线
         "presence_count": None,         # 上次确认/通知时的在线人数（仅展示用）
+        "discord_open_pending": False,  # 「邀请从不可用变为可用」通知在 Discord 渠道是否待发送
+        "wechat_open_pending": False,   # 「邀请从不可用变为可用」通知在微信渠道是否待发送
     }
 
 
@@ -169,6 +174,8 @@ def load_state():
         legacy_entry["wechat_member_count"] = loaded.get("notified_member_count")
         legacy_entry["discord_member_count"] = loaded.get("discord_member_count")
         legacy_entry["presence_count"] = loaded.get("notified_presence_count")
+        if legacy_entry["wechat_member_count"] is not None or legacy_entry["discord_member_count"] is not None:
+            legacy_entry["available"] = True  # 旧状态有基线，说明之前是有效的
         state["invites"][legacy_code] = legacy_entry
         print(f"[状态] 已把旧版人数基线迁移到邀请码 {legacy_code} 名下。")
 
@@ -498,6 +505,21 @@ def build_increase_message(code, guild_name, old_member, new_member, presence_co
     return title, "\n\n".join(lines)
 
 
+def build_open_message(code, guild_name, member_count, presence_count, now):
+    """构造「邀请从不可用变为可用」通知的标题和正文。"""
+    beijing_now = now.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
+    title = f"🔓 {code} 邀请开放了！"
+    lines = []
+    if guild_name:
+        lines.append(f"服务器：{guild_name}")
+    lines.append(f"邀请码：{code}")
+    lines.append(f"当前总人数：{member_count:,}")
+    lines.append(f"在线人数：{presence_count:,}" if presence_count is not None else "在线人数：暂时获取不到")
+    lines.append(f"检测时间：{beijing_now}（北京时间）")
+    lines.append(f"链接: https://discord.gg/{code}")
+    return title, "\n\n".join(lines)
+
+
 def main():
     # 当前时间（统一用 UTC 做比较，展示给用户时再换算成北京时间）。
     now = datetime.now(timezone.utc)
@@ -541,6 +563,17 @@ def main():
     for code in INVITE_CODES:
         results.append((code, fetch_invite(code)))
 
+    # 3.1 明确不可用（HTTP 404/410，即当前已关闭/失效）的邀请码：标记状态，不发通知。
+    #     注意：网络异常/429/5xx 属于 unknown，不会改变可用状态。
+    for code, info in results:
+        if info["status"] == "unavailable":
+            inv = ensure_invite_state(state, code)
+            if inv.get("available") is not False:
+                print(f"[状态][{code}] 邀请当前不可用（已关闭/失效），标记为不可用；等它重新可用（返回 200）时会立刻通知。")
+            inv["available"] = False
+            inv["discord_open_pending"] = False
+            inv["wechat_open_pending"] = False
+
     # 4. 同一服务器的多个邀请码去重：只由列表里第一个有效邀请码负责通知，其它邀请码镜像它的基线。
     guild_primary = {}  # guild_key -> 负责通知的邀请码
     for code, info in results:
@@ -565,6 +598,7 @@ def main():
                   f"由 {primary_code} 负责通知，{code} 的基线会自动同步。")
 
     # 增加通知的冷却判断（默认 0 分钟 = 不冷却，检测到增加就立刻通知）。
+    # 注意：邀请「从不可用变为可用」的开放通知不受这个冷却限制。
     last_at = state.get("last_member_notify_at")
     elapsed_minutes = None
     if last_at:
@@ -579,14 +613,62 @@ def main():
     )
 
     # 5. 核心判断：只看每个服务器【总人数】是否增加，各渠道按自己的基线独立记账。
-    any_increase_sent = False
+    any_notify_sent = False
 
     for code, info, inv in pending:
         member_count = info["member_count"]
         presence_count = info["presence_count"]
         guild_name = info.get("guild_name") or code
 
-        # ---------- Discord Webhook（不限量渠道，优先，不占微信额度） ----------
+        # 5.1 判断是不是「从不可用/关闭 -> 可用/开放」。
+        was_available = inv.get("available")
+        if was_available is None:
+            # 兼容旧状态：之前已经有基线说明以前就是可用的；没有基线则是第一次查到有效。
+            has_baseline = inv.get("wechat_member_count") is not None or inv.get("discord_member_count") is not None
+            inv["available"] = True
+            was_closed = False
+        else:
+            was_closed = (was_available is False)
+            inv["available"] = True
+
+        if was_closed:
+            # 重新开放：以当前人数为新基线（关闭前的老基线作废，避免误报人数增加），
+            # 并排队发送「邀请开放了」通知。这个通知不受冷却间隔限制。
+            inv["discord_member_count"] = member_count
+            inv["wechat_member_count"] = member_count
+            inv["presence_count"] = presence_count
+            inv["discord_open_pending"] = discord_on
+            inv["wechat_open_pending"] = wechat_on
+            print(f"[开放][{code}] 邀请从不可用变为可用（已开放）！排队发送开放通知，并把人数基线重置为 {member_count:,}。")
+
+        # 5.2 发送（或重试）「邀请开放了」通知；发送成功才清除待发标记。
+        if inv.get("discord_open_pending"):
+            if discord_on:
+                title, content = build_open_message(code, guild_name, member_count, presence_count, now)
+                if send_discord(title, content):
+                    inv["discord_open_pending"] = False
+                    any_notify_sent = True
+                else:
+                    print(f"[开放][{code}][Discord] 通知发送失败，下次检查会重试。")
+            else:
+                inv["discord_open_pending"] = False
+
+        if inv.get("wechat_open_pending"):
+            if wechat_on:
+                if not wechat_has_quota():
+                    print(f"[开放][{code}][微信] 今日微信额度已用完（{sent_today()}/{DAILY_NOTIFY_LIMIT}），开放通知留到下次补发。")
+                else:
+                    title, content = build_open_message(code, guild_name, member_count, presence_count, now)
+                    if send_serverchan(title, content):
+                        record_wechat_sent()
+                        inv["wechat_open_pending"] = False
+                        any_notify_sent = True
+                    else:
+                        print(f"[开放][{code}][微信] 通知发送失败，下次检查会重试。")
+            else:
+                inv["wechat_open_pending"] = False
+
+        # 5.3 人数增加判断（Discord 不限量、不占微信额度）。
         if discord_on:
             base = inv.get("discord_member_count")
             if base is None:
@@ -608,13 +690,13 @@ def main():
                     if send_discord(title, content):
                         inv["discord_member_count"] = member_count
                         inv["presence_count"] = presence_count
-                        any_increase_sent = True
+                        any_notify_sent = True
                     else:
                         print(f"[人数][{code}][Discord] 发送失败，保留基线，下次检查会重试。")
             else:
                 print(f"[人数][{code}][Discord] 总人数没有变化（{member_count:,}），无需通知。")
 
-        # ---------- 微信 Server酱（保留原有渠道，受每天 5 条额度限制） ----------
+        # 5.4 人数增加判断（微信 Server酱，受每天 5 条额度限制）。
         if wechat_on:
             base = inv.get("wechat_member_count")
             if base is None:
@@ -639,16 +721,16 @@ def main():
                         record_wechat_sent()
                         inv["wechat_member_count"] = member_count
                         inv["presence_count"] = presence_count
-                        any_increase_sent = True
+                        any_notify_sent = True
                     else:
                         print(f"[人数][{code}][微信] 发送失败，保留基线，下次检查会重试。")
             else:
                 print(f"[人数][{code}][微信] 总人数没有变化（{member_count:,}），无需通知。")
 
-    if any_increase_sent:
+    if any_notify_sent:
         state["last_member_notify_at"] = now.isoformat()
 
-    # 同一服务器的非主邀请码：镜像主邀请码的基线（保持状态完整、不单独通知）。
+    # 同一服务器的非主邀请码：镜像主邀请码的基线与可用状态（保持状态完整、不单独通知）。
     for code, info in results:
         if info["status"] != "ok" or info["member_count"] is None:
             continue
@@ -659,6 +741,9 @@ def main():
             primary_inv = ensure_invite_state(state, primary_code)
             inv["guild_id"] = info.get("guild_id")
             inv["guild_name"] = info.get("guild_name")
+            inv["available"] = True
+            inv["discord_open_pending"] = False
+            inv["wechat_open_pending"] = False
             inv["wechat_member_count"] = primary_inv.get("wechat_member_count")
             inv["discord_member_count"] = primary_inv.get("discord_member_count")
             inv["presence_count"] = primary_inv.get("presence_count")
@@ -683,7 +768,7 @@ def main():
                     online = f"{info['presence_count']:,}" if info["presence_count"] is not None else "未知"
                     hb_lines.append(f"- {code}（{name}）：总人数 {info['member_count']:,} / 在线 {online}")
                 elif info["status"] == "unavailable":
-                    hb_lines.append(f"- {code}：邀请不可用（可能已失效/过期）")
+                    hb_lines.append(f"- {code}：当前不可用/已关闭（404），开放时会立刻通知")
                 else:
                     hb_lines.append(f"- {code}：本轮查询失败")
             hb_content = (
