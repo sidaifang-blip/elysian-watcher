@@ -4,8 +4,9 @@
 Elysian Horizon Discord 邀请码人数监控脚本
 ==========================================
 
-这个脚本会定期查询 Discord 邀请码对应服务器的总人数，只在【总人数增加】时
-通过 Server酱（Server Chan）向微信推送通知，用来判断邀请是不是真的开放了。
+这个脚本会定期查询多个 Discord 邀请码（默认同时监控 ``elysianhorizon``、``puppyboo``、
+``TvenmeVWKd`` 三个）对应服务器的总人数，只在【总人数增加】时通过 Discord Webhook
+和微信 Server酱推送通知，用来判断邀请是不是真的开放了。
 
 为什么只看人数增加？
     Discord 邀请接口里的 guild.features / INVITES_DISABLED 并不可靠：
@@ -23,9 +24,10 @@ Elysian Horizon Discord 邀请码人数监控脚本
    免费版每天最多成功 5 条，额度用完/发送失败时基线不会更新，下次检查合并补发。
 
 通知规则：
-- 总人数增加                     -> 「📈 Elysian 人数增加了 +N」（两个渠道都发）
-- 每隔 HEARTBEAT_INTERVAL_HOURS  -> 「✅ Elysian 监控正常运行中」心跳
+- 任意一个邀请码对应服务器的总人数增加 -> 「📈 {邀请码} 人数增加了 +N」（两个渠道都发）
+- 每隔 HEARTBEAT_INTERVAL_HOURS        -> 「✅ Elysian 监控正常运行中」心跳（列出所有邀请码）
 - 总人数减少 / 只有在线人数变化 / 邀请接口状态变化 -> 都不通知
+- 某个邀请码失效（404/410）只跳过该邀请码，不影响其它邀请码；同一服务器的多个邀请码会按服务器 ID 去重，只通知一次。
 
 这个脚本被设计为在 GitHub Actions 里每 10 分钟运行一次。因为 GitHub Actions
 的运行环境是「一次性」的（每次跑完就销毁），所以我们把状态保存到仓库里的
@@ -47,8 +49,15 @@ import requests
 # 配置区：这些值你一般不需要改，如有需要可以通过环境变量覆盖。
 # ---------------------------------------------------------------------------
 
-# 要监控的 Discord 邀请码（就是邀请链接 https://discord.gg/XXXX 里的 XXXX 部分）。
-INVITE_CODE = os.environ.get("INVITE_CODE", "elysianhorizon")
+# 要监控的 Discord 邀请码列表（邀请链接 https://discord.gg/XXXX 里的 XXXX 部分，逗号分隔）。
+# 默认同时监控这三个；也可以用环境变量 INVITE_CODES="码1,码2,码3" 覆盖。
+DEFAULT_INVITE_CODES = "elysianhorizon,puppyboo,TvenmeVWKd"
+_raw_invite_codes = os.environ.get("INVITE_CODES") or os.environ.get("INVITE_CODE") or DEFAULT_INVITE_CODES
+INVITE_CODES = []
+for _code in _raw_invite_codes.split(","):
+    _code = _code.strip()
+    if _code and _code not in INVITE_CODES:
+        INVITE_CODES.append(_code)
 
 # Server酱 的 SendKey，从环境变量读取（在 GitHub Secrets 里配置为 SERVERCHAN_SENDKEY）。
 SERVERCHAN_SENDKEY = os.environ.get("SERVERCHAN_SENDKEY", "")
@@ -80,8 +89,10 @@ BEIJING_TZ = timezone(timedelta(hours=8))
 # 本地调试时默认关闭，避免误改本地仓库。可用环境变量 GIT_SYNC=1/0 强制开关。
 GIT_SYNC = os.environ.get("GIT_SYNC", "1" if os.environ.get("GITHUB_ACTIONS") == "true" else "0") == "1"
 
-# Discord API 地址。with_counts=true 让接口顺便返回服务器的在线/成员人数。
-DISCORD_API_URL = f"https://discord.com/api/v10/invites/{INVITE_CODE}?with_counts=true"
+def invite_api_url(code):
+    """拼出查询某个邀请码的 Discord API 地址（with_counts=true 会返回人数）。"""
+    return f"https://discord.com/api/v10/invites/{code}?with_counts=true"
+
 
 # Discord 要求请求里必须带 User-Agent，否则可能会被拒绝。
 REQUEST_HEADERS = {
@@ -93,17 +104,39 @@ REQUEST_HEADERS = {
 # 状态读写：把监控状态保存到本地 JSON 文件，方便跨次运行对比。
 # ---------------------------------------------------------------------------
 
+def new_invite_entry():
+    """单个邀请码的状态结构（每个邀请码独立记录人数基线）。"""
+    return {
+        "guild_id": None,               # 所属服务器 ID（用于同一服务器多邀请码去重）
+        "guild_name": None,             # 服务器名称
+        "wechat_member_count": None,    # 微信渠道：该邀请码对应服务器的总人数基线
+        "discord_member_count": None,   # Discord 渠道：该邀请码对应服务器的总人数基线
+        "presence_count": None,         # 上次确认/通知时的在线人数（仅展示用）
+    }
+
+
 def default_state():
     """返回一份初始状态（也用于兼容旧版本 state.json 里缺失的字段）。"""
     return {
-        "notified_member_count": None,    # 微信渠道：上次确认/通知过的总人数基线
-        "discord_member_count": None,     # Discord Webhook 渠道：上次确认/通知过的总人数基线
-        "notified_presence_count": None,  # 上次确认/通知时的在线人数（仅展示用，不触发通知）
+        "invites": {},                    # {邀请码: new_invite_entry()}
         "last_member_notify_at": None,    # 上次发送「人数增加」通知的时间（任一渠道成功）
         "last_heartbeat": None,           # 上次发送心跳通知的时间
         "notify_day": None,               # 微信额度统计对应的北京时间日期 YYYY-MM-DD
         "notify_day_sent": 0,             # 微信当天已成功发送的通知条数
     }
+
+
+def ensure_invite_state(state, code):
+    """取出（不存在则创建）某个邀请码的状态，并补齐缺失字段。"""
+    invites = state.setdefault("invites", {})
+    if not isinstance(invites, dict):
+        invites = state["invites"] = {}
+    entry = invites.get(code)
+    if not isinstance(entry, dict):
+        entry = invites[code] = new_invite_entry()
+    for key, value in new_invite_entry().items():
+        entry.setdefault(key, value)
+    return entry
 
 
 def load_state():
@@ -112,6 +145,7 @@ def load_state():
     如果文件不存在（比如第一次运行），就返回初始状态。
     如果文件损坏（例如曾经出现过 git 冲突标记），则打印警告并回退到初始状态，
     保证脚本不会因为一份坏掉的 state.json 而直接崩溃。
+    旧版 state.json 是单邀请码的扁平字段，这里会自动迁移到 "invites" 结构里。
     """
     state = default_state()
     if not os.path.exists(STATE_FILE):
@@ -126,10 +160,31 @@ def load_state():
         print(f"[警告] 读取 {STATE_FILE} 失败（{e}），本次使用默认状态继续。")
         return state
 
+    # 旧版扁平结构迁移：把原来的单邀请码人数基线迁移到第一个邀请码名下。
+    if "invites" not in loaded and any(
+        k in loaded for k in ("notified_member_count", "discord_member_count", "notified_presence_count")
+    ):
+        legacy_code = INVITE_CODES[0] if INVITE_CODES else "elysianhorizon"
+        legacy_entry = new_invite_entry()
+        legacy_entry["wechat_member_count"] = loaded.get("notified_member_count")
+        legacy_entry["discord_member_count"] = loaded.get("discord_member_count")
+        legacy_entry["presence_count"] = loaded.get("notified_presence_count")
+        state["invites"][legacy_code] = legacy_entry
+        print(f"[状态] 已把旧版人数基线迁移到邀请码 {legacy_code} 名下。")
+
     # 只保留当前版本用到的字段，旧版本遗留的 status / open_since 等字段自动丢弃。
-    for key in state:
+    for key in ("last_member_notify_at", "last_heartbeat", "notify_day", "notify_day_sent"):
         if key in loaded:
             state[key] = loaded[key]
+
+    loaded_invites = loaded.get("invites")
+    if isinstance(loaded_invites, dict):
+        for code, entry in loaded_invites.items():
+            if isinstance(entry, dict):
+                target = ensure_invite_state(state, str(code))
+                for key in target:
+                    if key in entry:
+                        target[key] = entry[key]
     return state
 
 
@@ -274,52 +329,57 @@ def finish(state):
 # ---------------------------------------------------------------------------
 # 核心：查询 Discord 邀请码当前状态和人数。
 # ---------------------------------------------------------------------------
+# 核心：查询单个 Discord 邀请码对应服务器的总人数 / 在线人数。
+# ---------------------------------------------------------------------------
 
-def fetch_invite():
-    """查询 Discord 邀请码接口，拿到服务器总人数 / 在线人数。
+def fetch_invite(code):
+    """查询指定 Discord 邀请码，拿到服务器总人数 / 在线人数 / 服务器信息。
 
     返回一个字典：
         {
-            "status": "open" / "paused" / "unknown",  # 仅用于日志，不用于通知判断
+            "status": "ok" / "unavailable" / "unknown",
             "member_count": int 或 None,    # approximate_member_count 总人数
             "presence_count": int 或 None,  # approximate_presence_count 在线人数
+            "guild_id": str 或 None,
+            "guild_name": str 或 None,
         }
 
     说明：
-        - 通知判断只看 member_count 是否增加；status（features 里有没有
-          INVITES_DISABLED）仅打印日志参考，不再用于触发任何推送。
-        - HTTP 404 / 410（邀请失效）        -> paused，人数返回 None，本轮跳过人数判断
-        - 网络异常、429、5xx 等临时故障     -> unknown（保持原状态，本轮跳过）
+        - 通知判断只看 member_count 是否增加；接口里的 INVITES_DISABLED 只打印日志参考。
+        - HTTP 404 / 410（邀请失效/过期）    -> unavailable，人数返回 None，本轮跳过该邀请码
+        - 网络异常、429、5xx 等临时故障     -> unknown（保持原状态，本轮跳过该邀请码）
     """
-    empty = {"status": "unknown", "member_count": None, "presence_count": None}
+    empty = {"status": "unknown", "member_count": None, "presence_count": None, "guild_id": None, "guild_name": None}
     try:
-        resp = requests.get(DISCORD_API_URL, headers=REQUEST_HEADERS, timeout=15)
+        resp = requests.get(invite_api_url(code), headers=REQUEST_HEADERS, timeout=15)
     except requests.RequestException as e:
-        print(f"[警告] 请求 Discord API 失败: {e}")
+        print(f"[警告][{code}] 请求 Discord API 失败: {e}")
         return empty
 
-    print(f"[查询] HTTP 状态码: {resp.status_code}")
+    print(f"[查询][{code}] HTTP 状态码: {resp.status_code}")
 
     if resp.status_code in (404, 410):
-        print(f"[查询] 邀请不可用(状态码 {resp.status_code}) -> 暂停(paused)")
-        return {"status": "paused", "member_count": None, "presence_count": None}
+        print(f"[查询][{code}] 邀请不可用(状态码 {resp.status_code})（可能已失效/过期），本轮跳过。")
+        return {"status": "unavailable", "member_count": None, "presence_count": None, "guild_id": None, "guild_name": None}
 
     if resp.status_code != 200:
-        # 429（限流）、5xx 等属于临时故障，不能当作「暂停」。
-        print(f"[警告] Discord API 返回临时错误状态码 {resp.status_code}，本轮跳过。")
+        print(f"[警告][{code}] Discord API 返回临时错误状态码 {resp.status_code}，本轮跳过。")
         return empty
 
     try:
         data = resp.json()
     except ValueError:
-        print("[警告] 响应不是合法 JSON，本轮跳过。")
+        print(f"[警告][{code}] 响应不是合法 JSON，本轮跳过。")
         return empty
 
-    # 正常的邀请数据里 "code" 等于邀请码本身，并且包含 guild 信息；
-    # 错误响应里 "code" 是一个数字错误码。先确认这是一份正常的邀请数据。
-    if not isinstance(data, dict) or (data.get("code") != INVITE_CODE and "guild" not in data):
-        print(f"[警告] 返回 200 但内容异常，本轮跳过: {str(data)[:200]}")
+    # 正常的邀请数据里 "code" 等于邀请码本身，并且包含 guild 信息。
+    if not isinstance(data, dict) or (data.get("code") != code and "guild" not in data):
+        print(f"[警告][{code}] 返回 200 但内容异常，本轮跳过: {str(data)[:200]}")
         return empty
+
+    guild = data.get("guild") or {}
+    guild_id = guild.get("id")
+    guild_name = guild.get("name")
 
     # 通过 with_counts=true 拿到的人数（Discord 官方标注为近似值，会有少量缓存延迟）。
     member_count = data.get("approximate_member_count")
@@ -328,20 +388,24 @@ def fetch_invite():
     presence_count = presence_count if isinstance(presence_count, int) and not isinstance(presence_count, bool) else None
 
     if member_count is not None:
-        print(f"[查询] 总人数: {member_count:,}，在线: {presence_count if presence_count is not None else '未知'}")
+        print(f"[查询][{code}] 服务器: {guild_name}，总人数: {member_count:,}，在线: {presence_count if presence_count is not None else '未知'}")
     else:
-        print("[警告] 响应里没有 approximate_member_count，无法获取人数。")
+        print(f"[警告][{code}] 响应里没有 approximate_member_count，无法获取人数。")
 
     # features 里是否含 INVITES_DISABLED 只打印日志参考，不用于通知判断。
-    features = data.get("guild", {}).get("features", []) or []
-    status = "paused" if "INVITES_DISABLED" in features else "open"
-    print(f"[查询] 接口 features 状态: {status}（仅供参考，通知只看总人数是否增加）")
+    features = guild.get("features", []) or []
+    features_status = "paused" if "INVITES_DISABLED" in features else "open"
+    print(f"[查询][{code}] 接口 features 状态: {features_status}（仅供参考，通知只看总人数是否增加）")
 
-    return {"status": status, "member_count": member_count, "presence_count": presence_count}
+    return {
+        "status": "ok",
+        "member_count": member_count,
+        "presence_count": presence_count,
+        "guild_id": str(guild_id) if guild_id is not None else None,
+        "guild_name": guild_name,
+    }
 
 
-# ---------------------------------------------------------------------------
-# 通知渠道 1：Discord Webhook（不限量）。
 # ---------------------------------------------------------------------------
 
 def send_discord(title, content=""):
@@ -418,30 +482,19 @@ def send_serverchan(title, content=""):
 # 文案格式化小工具。
 # ---------------------------------------------------------------------------
 
-def counts_line(member_count, presence_count):
-    parts = []
-    if member_count is not None:
-        parts.append(f"总人数 {member_count:,}")
-    if presence_count is not None:
-        parts.append(f"在线 {presence_count:,}")
-    return " / ".join(parts) if parts else "暂时获取不到"
-
-
-# ---------------------------------------------------------------------------
-# 主流程：把上面的部件组合起来。
-# ---------------------------------------------------------------------------
-
-def build_increase_message(old_member, new_member, presence_count, now):
+def build_increase_message(code, guild_name, old_member, new_member, presence_count, now):
     """构造「人数增加」通知的标题和正文（两个渠道共用同一份内容）。"""
     delta = new_member - old_member
     beijing_now = now.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
-    title = f"📈 Elysian 人数增加了 +{delta:,}"
-    lines = [
-        f"总人数：{old_member:,} → {new_member:,}（+{delta:,}）📈",
-        f"在线人数：{presence_count:,}" if presence_count is not None else "在线人数：暂时获取不到",
-        f"检测时间：{beijing_now}（北京时间）",
-        f"链接: https://discord.gg/{INVITE_CODE}",
-    ]
+    title = f"📈 {code} 人数增加了 +{delta:,}"
+    lines = []
+    if guild_name:
+        lines.append(f"服务器：{guild_name}")
+    lines.append(f"邀请码：{code}")
+    lines.append(f"总人数：{old_member:,} → {new_member:,}（+{delta:,}）📈")
+    lines.append(f"在线人数：{presence_count:,}" if presence_count is not None else "在线人数：暂时获取不到")
+    lines.append(f"检测时间：{beijing_now}（北京时间）")
+    lines.append(f"链接: https://discord.gg/{code}")
     return title, "\n\n".join(lines)
 
 
@@ -454,23 +507,15 @@ def main():
     state = load_state()
     print(f"[状态] 读取到旧状态: {state}")
 
-    # 2. 查询服务器人数。
-    info = fetch_invite()
-    if info["status"] == "unknown":
-        print("[判断] 本轮查询失败（网络或 Discord 临时故障），保持原状态不变，下次检查再试。")
-        return
-
-    member_count = info["member_count"]
-    presence_count = info["presence_count"]
-
     discord_on = bool(DISCORD_WEBHOOK_URL)
     wechat_on = bool(SERVERCHAN_SENDKEY)
     print(f"[渠道] Discord Webhook: {'已配置（不限量）' if discord_on else '未配置'}；"
           f"微信 Server酱: {'已配置（每天 %d 条额度）' % DAILY_NOTIFY_LIMIT if wechat_on else '未配置'}")
     if not discord_on and not wechat_on:
         print("[警告] 没有配置任何推送渠道，本轮只更新状态、不会发送通知。")
+    print(f"[监控] 本轮要检查 {len(INVITE_CODES)} 个邀请码: {', '.join(INVITE_CODES)}")
 
-    # 3. 微信额度控制（只统计 Server酱 成功发送的条数；Discord 不限量、不占额度）。
+    # 2. 微信每日额度控制（只统计 Server酱 成功发送的条数；Discord 不限量、不占额度）。
     today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
 
     def sent_today():
@@ -491,18 +536,33 @@ def main():
         state["notify_day_sent"] = int(state.get("notify_day_sent") or 0) + 1
         print(f"[额度] 微信今日已发送 {state['notify_day_sent']}/{DAILY_NOTIFY_LIMIT} 条。")
 
-    # 4. 初始化各渠道的人数基线（第一次运行/第一次启用某渠道时只记录基线，不发通知）。
-    if member_count is not None:
-        if wechat_on and state.get("notified_member_count") is None:
-            state["notified_member_count"] = member_count
-            state["notified_presence_count"] = presence_count
-            state["last_member_notify_at"] = None
-            print(f"[人数][微信] 首次记录人数基线：{counts_line(member_count, presence_count)}（不发送通知）")
-        if discord_on and state.get("discord_member_count") is None:
-            # 第一次启用 Discord：沿用现有的人数基线（微信基线或当前人数），避免重复/漏报。
-            inherited = state.get("notified_member_count")
-            state["discord_member_count"] = inherited if inherited is not None else member_count
-            print(f"[人数][Discord] 首次记录人数基线：{state['discord_member_count']:,}（不发送通知）")
+    # 3. 依次查询所有邀请码（某个邀请码失效/临时报错不会影响其它邀请码）。
+    results = []
+    for code in INVITE_CODES:
+        results.append((code, fetch_invite(code)))
+
+    # 4. 同一服务器的多个邀请码去重：只由列表里第一个有效邀请码负责通知，其它邀请码镜像它的基线。
+    guild_primary = {}  # guild_key -> 负责通知的邀请码
+    for code, info in results:
+        if info["status"] == "ok" and info["member_count"] is not None:
+            guild_key = info.get("guild_id") or f"code:{code}"
+            if guild_key not in guild_primary:
+                guild_primary[guild_key] = code
+
+    pending = []  # [(code, info, invite_state)] 本轮负责处理人数判断的邀请码
+    for code, info in results:
+        if info["status"] != "ok" or info["member_count"] is None:
+            continue
+        inv = ensure_invite_state(state, code)
+        inv["guild_id"] = info.get("guild_id")
+        inv["guild_name"] = info.get("guild_name")
+        guild_key = info.get("guild_id") or f"code:{code}"
+        primary_code = guild_primary.get(guild_key)
+        if primary_code == code:
+            pending.append((code, info, inv))
+        else:
+            print(f"[去重] 邀请码 {code} 与 {primary_code} 指向同一个服务器（{info.get('guild_name')}），"
+                  f"由 {primary_code} 负责通知，{code} 的基线会自动同步。")
 
     # 增加通知的冷却判断（默认 0 分钟 = 不冷却，检测到增加就立刻通知）。
     last_at = state.get("last_member_notify_at")
@@ -518,68 +578,90 @@ def main():
         or elapsed_minutes >= MEMBER_NOTIFY_INTERVAL_MINUTES
     )
 
-    # 5. 核心判断：只看【总人数】是否增加，各渠道按自己的基线独立记账。
+    # 5. 核心判断：只看每个服务器【总人数】是否增加，各渠道按自己的基线独立记账。
     any_increase_sent = False
 
-    if member_count is None:
-        print("[人数] 本轮没有拿到总人数（邀请可能已失效），跳过人数判断。")
-    else:
+    for code, info, inv in pending:
+        member_count = info["member_count"]
+        presence_count = info["presence_count"]
+        guild_name = info.get("guild_name") or code
+
         # ---------- Discord Webhook（不限量渠道，优先，不占微信额度） ----------
         if discord_on:
-            base = state.get("discord_member_count")
+            base = inv.get("discord_member_count")
             if base is None:
-                state["discord_member_count"] = member_count
-                print(f"[人数][Discord] 记录人数基线：{member_count:,}（不发送通知）")
+                inv["discord_member_count"] = member_count
+                inv["presence_count"] = presence_count
+                print(f"[人数][{code}][Discord] 首次记录人数基线：{member_count:,}（不发送通知）")
             elif member_count < base:
                 # 人数减少 = 有人被踢/退出，不代表开放，不通知，只把基线降下来。
-                print(f"[人数][Discord] 总人数减少：{base:,} → {member_count:,}（{member_count - base:+,}），不通知，更新基线。")
-                state["discord_member_count"] = member_count
+                print(f"[人数][{code}][Discord] 总人数减少：{base:,} → {member_count:,}（{member_count - base:+,}），不通知，更新基线。")
+                inv["discord_member_count"] = member_count
+                inv["presence_count"] = presence_count
             elif member_count > base:
                 delta = member_count - base
                 if not cooldown_ok:
-                    print(f"[人数][Discord] 总人数增加了 +{delta:,}，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
+                    print(f"[人数][{code}][Discord] 总人数增加了 +{delta:,}，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
                           f"（冷却 {MEMBER_NOTIFY_INTERVAL_MINUTES} 分钟），稍后合并通知。")
                 else:
-                    title, content = build_increase_message(base, member_count, presence_count, now)
+                    title, content = build_increase_message(code, guild_name, base, member_count, presence_count, now)
                     if send_discord(title, content):
-                        state["discord_member_count"] = member_count
+                        inv["discord_member_count"] = member_count
+                        inv["presence_count"] = presence_count
                         any_increase_sent = True
                     else:
-                        print("[人数][Discord] 发送失败，保留基线，下次检查会重试。")
+                        print(f"[人数][{code}][Discord] 发送失败，保留基线，下次检查会重试。")
             else:
-                print(f"[人数][Discord] 总人数没有变化（{member_count:,}），无需通知。")
+                print(f"[人数][{code}][Discord] 总人数没有变化（{member_count:,}），无需通知。")
 
         # ---------- 微信 Server酱（保留原有渠道，受每天 5 条额度限制） ----------
         if wechat_on:
-            base = state.get("notified_member_count")
+            base = inv.get("wechat_member_count")
             if base is None:
-                state["notified_member_count"] = member_count
-                print(f"[人数][微信] 记录人数基线：{member_count:,}（不发送通知）")
+                inv["wechat_member_count"] = member_count
+                inv["presence_count"] = presence_count
+                print(f"[人数][{code}][微信] 首次记录人数基线：{member_count:,}（不发送通知）")
             elif member_count < base:
-                print(f"[人数][微信] 总人数减少：{base:,} → {member_count:,}（{member_count - base:+,}），不通知，更新基线。")
-                state["notified_member_count"] = member_count
+                print(f"[人数][{code}][微信] 总人数减少：{base:,} → {member_count:,}（{member_count - base:+,}），不通知，更新基线。")
+                inv["wechat_member_count"] = member_count
+                inv["presence_count"] = presence_count
             elif member_count > base:
                 delta = member_count - base
                 if not cooldown_ok:
-                    print(f"[人数][微信] 总人数增加了 +{delta:,}，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
+                    print(f"[人数][{code}][微信] 总人数增加了 +{delta:,}，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
                           f"（冷却 {MEMBER_NOTIFY_INTERVAL_MINUTES} 分钟），稍后合并通知。")
                 elif not wechat_has_quota():
-                    print(f"[人数][微信] 总人数增加了 +{delta:,}，但今日微信额度已用完"
+                    print(f"[人数][{code}][微信] 总人数增加了 +{delta:,}，但今日微信额度已用完"
                           f"（{sent_today()}/{DAILY_NOTIFY_LIMIT}），保留基线，留到下次补发。")
                 else:
-                    title, content = build_increase_message(base, member_count, presence_count, now)
+                    title, content = build_increase_message(code, guild_name, base, member_count, presence_count, now)
                     if send_serverchan(title, content):
                         record_wechat_sent()
-                        state["notified_member_count"] = member_count
+                        inv["wechat_member_count"] = member_count
+                        inv["presence_count"] = presence_count
                         any_increase_sent = True
                     else:
-                        print("[人数][微信] 发送失败，保留基线，下次检查会重试。")
+                        print(f"[人数][{code}][微信] 发送失败，保留基线，下次检查会重试。")
             else:
-                print(f"[人数][微信] 总人数没有变化（{member_count:,}），无需通知。")
+                print(f"[人数][{code}][微信] 总人数没有变化（{member_count:,}），无需通知。")
 
-        if any_increase_sent:
-            state["last_member_notify_at"] = now.isoformat()
-            state["notified_presence_count"] = presence_count
+    if any_increase_sent:
+        state["last_member_notify_at"] = now.isoformat()
+
+    # 同一服务器的非主邀请码：镜像主邀请码的基线（保持状态完整、不单独通知）。
+    for code, info in results:
+        if info["status"] != "ok" or info["member_count"] is None:
+            continue
+        guild_key = info.get("guild_id") or f"code:{code}"
+        primary_code = guild_primary.get(guild_key)
+        if primary_code != code:
+            inv = ensure_invite_state(state, code)
+            primary_inv = ensure_invite_state(state, primary_code)
+            inv["guild_id"] = info.get("guild_id")
+            inv["guild_name"] = info.get("guild_name")
+            inv["wechat_member_count"] = primary_inv.get("wechat_member_count")
+            inv["discord_member_count"] = primary_inv.get("discord_member_count")
+            inv["presence_count"] = primary_inv.get("presence_count")
 
     # 6. 心跳：每隔 HEARTBEAT_INTERVAL_HOURS 小时发一条「监控正常」通知，
     #    优先级低于人数增加通知；微信只使用当天剩余的额度。
@@ -594,13 +676,22 @@ def main():
             hb_elapsed = HEARTBEAT_INTERVAL_HOURS  # 触发首次心跳
         if hb_elapsed >= HEARTBEAT_INTERVAL_HOURS:
             print("[心跳] 距上次心跳已满间隔，排队发送「监控正常」通知。")
-            hb_title = "✅ Elysian 监控正常运行中"
+            hb_lines = ["脚本运行正常。"]
+            for code, info in results:
+                if info["status"] == "ok" and info["member_count"] is not None:
+                    name = info.get("guild_name") or code
+                    online = f"{info['presence_count']:,}" if info["presence_count"] is not None else "未知"
+                    hb_lines.append(f"- {code}（{name}）：总人数 {info['member_count']:,} / 在线 {online}")
+                elif info["status"] == "unavailable":
+                    hb_lines.append(f"- {code}：邀请不可用（可能已失效/过期）")
+                else:
+                    hb_lines.append(f"- {code}：本轮查询失败")
             hb_content = (
-                "脚本运行正常。\n\n"
-                f"当前人数：{counts_line(member_count, presence_count)}\n\n"
-                f"（这是每 {HEARTBEAT_INTERVAL_HOURS:.0f} 小时一次的例行心跳，"
+                "\n".join(hb_lines)
+                + f"\n\n（这是每 {HEARTBEAT_INTERVAL_HOURS:.0f} 小时一次的例行心跳，"
                 "用于确认监控还活着，无需理会）"
             )
+            hb_title = "✅ Elysian 监控正常运行中"
             hb_sent = False
             if discord_on and send_discord(hb_title, hb_content):
                 hb_sent = True
