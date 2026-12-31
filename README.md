@@ -1,9 +1,12 @@
 # Elysian Watcher 🛰️
 
 一个用来**监控 Discord 服务器总人数变化**的小项目。它每 10 分钟查询一次指定的
-Discord 邀请码（默认是 `elysianhorizon`），**只有当服务器总人数增加时**才通过
-[Server酱](https://sct.ftqq.com/) 给你的**微信**发送通知——因为总人数增加才说明
-真的有人加入了、邀请确实开放了。
+Discord 邀请码（默认是 `elysianhorizon`），**只有当服务器总人数增加时**才推送通知——
+因为总人数增加才说明真的有人加入了、邀请确实开放了。
+
+支持两个推送渠道（**互不影响，可同时开启**）：
+- **Discord Webhook（不限量，推荐）**：每条通知都会发到你的 Discord 频道，不受每天 5 条的限制。
+- **微信 Server酱（保留原有渠道）**：继续推送到微信，受免费版每天 5 条额度限制。
 
 > 为什么不再按邀请状态推送？
 > Discord 邀请接口里的 `guild.features / INVITES_DISABLED` 并不可靠：管理员只是把
@@ -35,8 +38,12 @@ Discord 邀请码（默认是 `elysianhorizon`），**只有当服务器总人�
   ```
 - ✅ **总人数减少不通知**（视为被踢/退出），直接把比较基线更新为更小的值，之后从新基线重新判断增加。
 - ✅ **每日心跳**：每隔 24 小时发一条 `✅ Elysian 监控正常运行中`（带当前人数），即使没有人数变化也能确认脚本还活着。
-- ✅ 使用 **Server酱** 推送到微信。
-- ✅ **每日额度控制**：Server酱免费版每天最多成功发送 **5 条**通知。人数增加通知优先发送，心跳使用剩余额度；额度不够或发送失败时基线不会变化，下次检查会把期间的变化合并后再补发，不会丢。
+- ✅ **双向推送**：
+  - **Discord Webhook（不限量）**：配置 `DISCORD_WEBHOOK_URL` 后，每次人数增加和每日心跳都会发到 Discord，不受条数限制。
+  - **微信 Server酱**：配置 `SERVERCHAN_SENDKEY` 后继续推送到微信，每天最多成功 5 条。
+  - 两个渠道各自记录人数基线、互不占用额度：微信额度用完时 Discord 照常每条都发，微信则保留基线、等额度恢复后合并补发。
+- ✅ 使用 **Server酱** 推送到微信，使用 **Discord Webhook** 做不限量通知。
+- ✅ **微信每日额度控制**：Server酱免费版每天最多成功发送 **5 条**通知。人数增加通知优先发送，心跳使用剩余额度；额度不够或发送失败时基线不会变化，下次检查会把期间的变化合并后再补发，不会丢。
 - ✅ 状态保存在仓库的 `state.json` 中，自动跨运行记忆；自动同步远端、自动处理 `state.json` 冲突，不会因为并发提交而失败。
 
 ---
@@ -52,11 +59,12 @@ GitHub Actions 定时器（每 10 分钟）
         ├─ 从远端同步最新 state.json（自动处理冲突/遗留变基）
         ├─ 调用 Discord API 读取 approximate_member_count（总人数）
         ├─ 和上次记录的总人数比较
-        │     ├─ 增加     ：发送「📈 Elysian 人数增加了 +N」，更新基线
+        │     ├─ 增加     ：发「📈 Elysian 人数增加了 +N」，更新基线
         │     ├─ 减少     ：不通知，更新基线（被踢/退出）
         │     └─ 没变化   ：不通知
-        ├─ 满 24 小时      ：发送「✅ 监控正常运行中」心跳（用剩余额度）
-        ├─ 通过 Server酱 推送到微信（按每日额度发送，没发出去的自动留到下次补发）
+        ├─ 满 24 小时      ：发「✅ 监控正常运行中」心跳
+        ├─ 推送：Discord Webhook（每条都发，不限量）
+        │        + 微信 Server酱（每天 5 条额度，用完留到下次补发）
         └─ 写回 state.json 并提交推送回仓库（自动处理冲突和重试）
 ```
 
@@ -103,28 +111,37 @@ elysian-watcher/
 2. 把本项目的所有文件（`check_invite.py`、`requirements.txt`、`state.json`、
    `README.md`、`.github/workflows/check.yml`）上传上去。
 
-### 第 3 步：配置 Secrets（填入 SendKey）
+### 第 3 步：创建 Discord Webhook（不限量渠道，推荐）
 
-这是**最关键**的一步，把你的 SendKey 安全地告诉 GitHub：
+1. 在 Discord 里打开你想接收通知的服务器（建议自己建一个只有自己的私人服务器），进入 **服务器设置 → 整合 → Webhook**（手机端：频道设置 → 整合 → Webhook）。
+2. 点击 **新建 Webhook**，选择要发消息的频道，复制 **Webhook URL**（形如 `https://discord.com/api/webhooks/...`）。
+3. 打开 GitHub 仓库页面 → **Settings → Secrets and variables → Actions → New repository secret**：
+   - **Name（名称）**：`DISCORD_WEBHOOK_URL`
+   - **Secret（值）**：粘贴刚复制的 Webhook URL
+4. 点击 **Add secret** 保存。
 
-1. 进入你的仓库页面，点击顶部的 **Settings**（设置）。
-2. 左侧菜单选择 **Secrets and variables → Actions**。
-3. 点击 **New repository secret**（新建仓库密钥）。
-4. 填写：
+> ⚠️ Webhook URL 相当于密码，不要发到公开场合；如果泄露，可以在 Discord 里删除并重建 Webhook。
+
+### 第 4 步：配置微信 Server酱（保留原有渠道，可选）
+
+原来的微信推送不用关。把你已有的 SendKey 填到 GitHub Secrets：
+
+1. 进入仓库 **Settings → Secrets and variables → Actions → New repository secret**。
+2. 填写：
    - **Name（名称）**：`SERVERCHAN_SENDKEY`  ← 必须**完全一致**，注意大小写！
-   - **Secret（值）**：粘贴你在第 1 步复制的 SendKey。
-5. 点击 **Add secret** 保存。
+   - **Secret（值）**：你的 Server酱 SendKey（形如 `SCT123456...`）。
+3. 点击 **Add secret** 保存。
 
-> ⚠️ 名称必须正好是 `SERVERCHAN_SENDKEY`，否则脚本读不到，会无法发送通知。
+> 两个 Secret 都配置 = Discord + 微信双渠道推送；只配其中一个也能正常工作。
 
-### 第 4 步：开启 GitHub Actions
+### 第 5 步：开启 GitHub Actions
 
 1. 进入仓库的 **Actions** 标签页。
 2. 如果看到提示「Workflows aren't being run on this forked repository」，
    点击绿色按钮 **I understand my workflows, go ahead and enable them** 启用。
 3. 启用后，定时任务（每 10 分钟）就会开始自动运行了。
 
-### 第 5 步：手动测试一次（可选但推荐）
+### 第 6 步：手动测试一次（可选但推荐）
 
 不想等 10 分钟？可以手动触发一次来验证配置是否正确：
 
@@ -133,7 +150,7 @@ elysian-watcher/
 3. 点击右侧的 **Run workflow** 按钮，再点一次确认。
 4. 等待运行完成，点进去查看日志（Log），确认脚本正常运行、没有报错。
 
-完成！之后只要服务器总人数增加，你的微信就会收到通知 🎉
+完成！之后只要服务器总人数增加，Discord（以及微信）就会收到通知 🎉
 
 ---
 
@@ -146,21 +163,21 @@ elysian-watcher/
 | 环境变量              | 说明                                | 默认值            |
 | --------------------- | ----------------------------------- | ----------------- |
 | `INVITE_CODE`         | 要监控的 Discord 邀请码             | `elysianhorizon`  |
-| `SERVERCHAN_SENDKEY`  | Server酱 的 SendKey（**必填**）     | 无                |
+| `DISCORD_WEBHOOK_URL` | Discord Webhook 地址（**不限量渠道**，配到 Secret 同名） | 无（不配置则不启用） |
+| `SERVERCHAN_SENDKEY`  | Server酱 的 SendKey（微信渠道，配到 Secret 同名） | 无（不配置则不启用） |
 | `HEARTBEAT_INTERVAL_HOURS` | 心跳通知间隔（小时），设 `0` 关闭 | `24`              |
-| `MEMBER_NOTIFY_INTERVAL_MINUTES` | 两次人数增加通知的最小间隔（分钟），`0` = 检测到增加就通知 | `0` |
-| `DAILY_NOTIFY_LIMIT`  | 每天最多成功发送多少条通知，`0` = 不限制 | `5`（Server酱免费版上限） |
+| `MEMBER_NOTIFY_INTERVAL_MINUTES` | 两次人数增加通知的最小间隔（分钟），`0` = 检测到增加就通知（两个渠道都适用） | `0` |
+| `DAILY_NOTIFY_LIMIT`  | **微信渠道**每天最多成功发送多少条通知，`0` = 不限制 | `5`（Server酱免费版上限） |
 | `STATE_FILE`          | 状态文件名                          | `state.json`      |
 
-### 关于 Server酱 的 5 条/天限制
+### 两个渠道的额度与节奏
 
-- Server酱免费版**每天最多只能成功发送 5 条**通知（按北京时间零点重置）。
-- 默认没有冷却间隔：只要某次 10 分钟检查发现总人数比基线多，就会尝试发一条
-  `📈 Elysian 人数增加了 +N`。人数持续上涨时，每天最多成功发 5 条，额度用完后
-  基线不会更新，第二天第一次检查会把期间累计的增加量合并成一条补发。
-- 如果不想短时间内连续收到多条，可以把 `MEMBER_NOTIFY_INTERVAL_MINUTES` 设成
-  例如 `60`（至少间隔 1 小时，期间的增加量合并为一条）。
-- 如果升级了 Server酱额度或换用其它推送渠道，可以调大 `DAILY_NOTIFY_LIMIT`。
+- **Discord Webhook（不限量）**：每次检测到总人数增加都会立刻发一条 `📈 Elysian 人数增加了 +N`，每日心跳也会发到这里，不受 5 条限制（Discord 自身只有很宽松的频率限制，10 分钟一条完全够用）。
+- **微信 Server酱（每天 5 条）**：免费版**每天最多只能成功发送 5 条**通知（按北京时间零点重置）。人数增加通知优先发送，心跳用剩余额度；额度用完或发送失败时**只有微信渠道的基线不更新**，等额度恢复后把期间累计的增加量合并成一条补发。
+- 两个渠道**各自独立记录人数基线**：即使微信额度用完了，Discord 依然每条增加都会通知；微信补发时显示的是它自己上次通知以来累计的变化。
+- 默认没有冷却间隔。如果不想短时间内连续收到多条，可以把 `MEMBER_NOTIFY_INTERVAL_MINUTES` 设成
+  例如 `60`（至少间隔 1 小时，两个渠道的期间增加量都会合并为一条）。
+- 如果升级了 Server酱额度，可以调大 `DAILY_NOTIFY_LIMIT`。
 
 ### 修改检查频率
 
@@ -203,12 +220,13 @@ python check_invite.py
 ## ❓ 常见问题（FAQ）
 
 **Q：为什么我没收到通知？**
-- 确认 `SERVERCHAN_SENDKEY` 这个 Secret 名称拼写完全正确，并且 Server酱 已绑定微信。
+- 确认对应渠道的 Secret 名称拼写完全正确：Discord 是 `DISCORD_WEBHOOK_URL`，微信是 `SERVERCHAN_SENDKEY`；并且 workflow 的运行步骤已经通过 `env:` 把它们传进脚本（本仓库已配置好）。
 - 只有**总人数增加**才会通知：总人数没变、减少（被踢），或者只有在线人数变化，都不会发消息，这是正常的。
-- Server酱免费版每天最多成功发送 5 条；额度用完后当天的通知会被暂缓，第二天（北京时间零点后）自动补发。
+- 微信 Server酱免费版每天最多成功发送 5 条；额度用完后微信通知会被暂缓，第二天（北京时间零点后）自动补发；Discord 渠道不受此限制，每条增加都会发。
+- 如果 Discord 没收到：确认 Webhook URL 没有失效/被删除，且机器人有权限在目标频道发消息；Actions 日志里 `[渠道]` 那行会显示是否识别到了两个渠道。
 
 **Q：人数增加通知是什么格式？多久发一次？**
-- 标题是 `📈 Elysian 人数增加了 +14`，正文类似：
+- 标题是 `📈 Elysian 人数增加了 +14`，Discord 和微信两个渠道内容一样，正文类似：
   ```
   总人数：169,516 → 169,530（+14）📈
 
@@ -218,8 +236,8 @@ python check_invite.py
 
   链接: https://discord.gg/elysianhorizon
   ```
-- 默认每 10 分钟检查一次，检测到总人数增加就立即尝试通知；受每天 5 条额度限制。
-- 如果发送失败（例如额度已满），基线不会更新，下次检查会把期间累计的增加量合并后再通知；
+- 默认每 10 分钟检查一次，检测到总人数增加就立即通知：Discord 每条都发；微信每天最多成功 5 条。
+- 如果微信发送失败或额度已满，微信自己的基线不会更新，下次检查会把期间累计的增加量合并后再通知（Discord 不受影响，照常每条发）；
   期间如果人数又跌回基线以下（被踢），则按减少处理，不通知。
 - 人数来自 Discord 的 `approximate_member_count`，是官方给出的近似值，会有几分钟的缓存延迟，属正常现象。
 
@@ -233,7 +251,7 @@ python check_invite.py
 **Q：怎么知道脚本有没有在正常跑？**
 - 两种办法：
   1. 打开仓库的 **Actions** 页面，每次运行都会有一条记录，**绿勾**就是成功（这是最权威的方式）。
-  2. 看微信里的**每日心跳**通知 `✅ Elysian 监控正常运行中`——每 24 小时一条，收到就说明它还活着。
+  2. 看**每日心跳**通知 `✅ Elysian 监控正常运行中`——每 24 小时一条，Discord 一定会收到，微信在还有额度时也会收到。
 - 注意：总人数没有变化时，脚本不会提交也不会发通知，所以**仓库首页的提交历史不会变化**，这是正常的。
 
 ---

@@ -16,14 +16,16 @@ Elysian Horizon Discord 邀请码人数监控脚本
     - 总人数减少 -> 有人被踢/退出，不代表开放 -> 不通知，只更新基线；
     - 在线人数只在通知正文里展示，不触发通知。
 
-通知规则：
-- 总人数增加                     -> 「📈 Elysian 人数增加了 +N」
-- 每隔 HEARTBEAT_INTERVAL_HOURS  -> 「✅ Elysian 监控正常运行中」心跳
+通知渠道（两个渠道可以同时开启，互不影响）：
+1. Discord Webhook（不限量，推荐）：配置环境变量 / Secret ``DISCORD_WEBHOOK_URL`` 后，
+   每条通知都会发到这个 Webhook，不受每天 5 条的限制。
+2. 微信 Server酱（保留原有渠道）：配置 ``SERVERCHAN_SENDKEY`` 后继续推送；
+   免费版每天最多成功 5 条，额度用完/发送失败时基线不会更新，下次检查合并补发。
 
-关于 Server酱 的每日额度：
-    Server酱免费版每天最多成功发送 5 条消息。脚本会记录当天已成功发送的条数，
-    人数增加通知优先发送，心跳用剩余额度；发送失败或额度不足时基线不会更新，
-    下次检查会把期间的变化合并后再通知（不会丢失）。
+通知规则：
+- 总人数增加                     -> 「📈 Elysian 人数增加了 +N」（两个渠道都发）
+- 每隔 HEARTBEAT_INTERVAL_HOURS  -> 「✅ Elysian 监控正常运行中」心跳
+- 总人数减少 / 只有在线人数变化 / 邀请接口状态变化 -> 都不通知
 
 这个脚本被设计为在 GitHub Actions 里每 10 分钟运行一次。因为 GitHub Actions
 的运行环境是「一次性」的（每次跑完就销毁），所以我们把状态保存到仓库里的
@@ -50,6 +52,10 @@ INVITE_CODE = os.environ.get("INVITE_CODE", "elysianhorizon")
 
 # Server酱 的 SendKey，从环境变量读取（在 GitHub Secrets 里配置为 SERVERCHAN_SENDKEY）。
 SERVERCHAN_SENDKEY = os.environ.get("SERVERCHAN_SENDKEY", "")
+
+# Discord Webhook 地址（不限量推送渠道）。在 Discord 频道设置 → 整合 → Webhook 里创建，
+# 把完整 URL 配到 GitHub Secrets 的 DISCORD_WEBHOOK_URL；留空则只使用 Server酱。
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 
 # 保存状态的文件名。
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
@@ -90,12 +96,13 @@ REQUEST_HEADERS = {
 def default_state():
     """返回一份初始状态（也用于兼容旧版本 state.json 里缺失的字段）。"""
     return {
-        "notified_member_count": None,    # 上次确认/通知过的总人数基线（判断人数增加的依据）
+        "notified_member_count": None,    # 微信渠道：上次确认/通知过的总人数基线
+        "discord_member_count": None,     # Discord Webhook 渠道：上次确认/通知过的总人数基线
         "notified_presence_count": None,  # 上次确认/通知时的在线人数（仅展示用，不触发通知）
-        "last_member_notify_at": None,    # 上次发送「人数增加」通知的时间
+        "last_member_notify_at": None,    # 上次发送「人数增加」通知的时间（任一渠道成功）
         "last_heartbeat": None,           # 上次发送心跳通知的时间
-        "notify_day": None,               # 额度统计对应的北京时间日期 YYYY-MM-DD
-        "notify_day_sent": 0,             # 当天已成功发送的通知条数
+        "notify_day": None,               # 微信额度统计对应的北京时间日期 YYYY-MM-DD
+        "notify_day_sent": 0,             # 微信当天已成功发送的通知条数
     }
 
 
@@ -334,10 +341,44 @@ def fetch_invite():
 
 
 # ---------------------------------------------------------------------------
-# 通知：通过 Server酱 推送微信通知。
+# 通知渠道 1：Discord Webhook（不限量）。
 # ---------------------------------------------------------------------------
 
-def send_notification(title, content=""):
+def send_discord(title, content=""):
+    """通过 Discord Webhook 发送消息（不限量推送渠道）。
+
+    Discord Webhook 成功时返回 HTTP 204；失败返回 False（不抛异常）。
+    注意：不打印完整 Webhook URL，避免密钥泄露到 Actions 日志里。
+    """
+    if not DISCORD_WEBHOOK_URL:
+        print("[错误] 未配置 DISCORD_WEBHOOK_URL，无法发送 Discord 通知。")
+        return False
+
+    text = f"**{title}**\n{content}" if content else f"**{title}**"
+    payload = {
+        "username": "Elysian Watcher",
+        "content": text[:2000],  # Discord 单条消息上限 2000 字符
+        "allowed_mentions": {"parse": []},  # 不 @任何人
+    }
+    try:
+        resp = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=15)
+    except requests.RequestException as e:
+        print(f"[错误] 发送 Discord 通知请求失败: {e}")
+        return False
+
+    if resp.status_code in (200, 204):
+        print(f"[通知][Discord] 发送成功: {title}")
+        return True
+
+    print(f"[错误][Discord] 通知发送失败: HTTP {resp.status_code} {resp.text[:200]}")
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 通知渠道 2：微信 Server酱（保留原有渠道，每天 5 条额度）。
+# ---------------------------------------------------------------------------
+
+def send_serverchan(title, content=""):
     """通过 Server酱（Server Chan Turbo）发送微信服务通知。
 
     参数：
@@ -390,6 +431,20 @@ def counts_line(member_count, presence_count):
 # 主流程：把上面的部件组合起来。
 # ---------------------------------------------------------------------------
 
+def build_increase_message(old_member, new_member, presence_count, now):
+    """构造「人数增加」通知的标题和正文（两个渠道共用同一份内容）。"""
+    delta = new_member - old_member
+    beijing_now = now.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
+    title = f"📈 Elysian 人数增加了 +{delta:,}"
+    lines = [
+        f"总人数：{old_member:,} → {new_member:,}（+{delta:,}）📈",
+        f"在线人数：{presence_count:,}" if presence_count is not None else "在线人数：暂时获取不到",
+        f"检测时间：{beijing_now}（北京时间）",
+        f"链接: https://discord.gg/{INVITE_CODE}",
+    ]
+    return title, "\n\n".join(lines)
+
+
 def main():
     # 当前时间（统一用 UTC 做比较，展示给用户时再换算成北京时间）。
     now = datetime.now(timezone.utc)
@@ -408,7 +463,14 @@ def main():
     member_count = info["member_count"]
     presence_count = info["presence_count"]
 
-    # 3. 每日额度控制（按北京时间日期计算；Server酱免费版每天最多成功发送 5 条）。
+    discord_on = bool(DISCORD_WEBHOOK_URL)
+    wechat_on = bool(SERVERCHAN_SENDKEY)
+    print(f"[渠道] Discord Webhook: {'已配置（不限量）' if discord_on else '未配置'}；"
+          f"微信 Server酱: {'已配置（每天 %d 条额度）' % DAILY_NOTIFY_LIMIT if wechat_on else '未配置'}")
+    if not discord_on and not wechat_on:
+        print("[警告] 没有配置任何推送渠道，本轮只更新状态、不会发送通知。")
+
+    # 3. 微信额度控制（只统计 Server酱 成功发送的条数；Discord 不限量、不占额度）。
     today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
 
     def sent_today():
@@ -419,80 +481,108 @@ def main():
         except (TypeError, ValueError):
             return 0
 
-    def send_with_budget(title, content=""):
-        """在当天额度内发送一条通知；额度不足或发送失败都返回 False。"""
-        if DAILY_NOTIFY_LIMIT > 0 and sent_today() >= DAILY_NOTIFY_LIMIT:
-            print(f"[额度] 今日额度已用完（{sent_today()}/{DAILY_NOTIFY_LIMIT}），暂缓发送: {title}")
-            return False
-        ok = send_notification(title, content)
-        if ok:
-            if state.get("notify_day") != today:
-                state["notify_day"] = today
-                state["notify_day_sent"] = 0
-            state["notify_day_sent"] = int(state.get("notify_day_sent") or 0) + 1
-            print(f"[额度] 今日已发送 {state['notify_day_sent']}/{DAILY_NOTIFY_LIMIT} 条。")
-        return ok
+    def wechat_has_quota():
+        return DAILY_NOTIFY_LIMIT <= 0 or sent_today() < DAILY_NOTIFY_LIMIT
 
-    # 4. 核心判断：只看【总人数】。
-    #    - 总人数增加 -> 真的有人加入了（邀请确实开放）-> 发通知；
-    #    - 总人数减少 -> 有人被踢/退出，不代表开放 -> 不通知，只更新基线；
-    #    - 在线人数变化不触发通知，只在通知正文里展示。
-    old_member = state.get("notified_member_count")
+    def record_wechat_sent():
+        if state.get("notify_day") != today:
+            state["notify_day"] = today
+            state["notify_day_sent"] = 0
+        state["notify_day_sent"] = int(state.get("notify_day_sent") or 0) + 1
+        print(f"[额度] 微信今日已发送 {state['notify_day_sent']}/{DAILY_NOTIFY_LIMIT} 条。")
+
+    # 4. 初始化各渠道的人数基线（第一次运行/第一次启用某渠道时只记录基线，不发通知）。
+    if member_count is not None:
+        if wechat_on and state.get("notified_member_count") is None:
+            state["notified_member_count"] = member_count
+            state["notified_presence_count"] = presence_count
+            state["last_member_notify_at"] = None
+            print(f"[人数][微信] 首次记录人数基线：{counts_line(member_count, presence_count)}（不发送通知）")
+        if discord_on and state.get("discord_member_count") is None:
+            # 第一次启用 Discord：沿用现有的人数基线（微信基线或当前人数），避免重复/漏报。
+            inherited = state.get("notified_member_count")
+            state["discord_member_count"] = inherited if inherited is not None else member_count
+            print(f"[人数][Discord] 首次记录人数基线：{state['discord_member_count']:,}（不发送通知）")
+
+    # 增加通知的冷却判断（默认 0 分钟 = 不冷却，检测到增加就立刻通知）。
+    last_at = state.get("last_member_notify_at")
+    elapsed_minutes = None
+    if last_at:
+        try:
+            elapsed_minutes = (now - datetime.fromisoformat(last_at)).total_seconds() / 60.0
+        except ValueError:
+            elapsed_minutes = None
+    cooldown_ok = (
+        elapsed_minutes is None
+        or MEMBER_NOTIFY_INTERVAL_MINUTES <= 0
+        or elapsed_minutes >= MEMBER_NOTIFY_INTERVAL_MINUTES
+    )
+
+    # 5. 核心判断：只看【总人数】是否增加，各渠道按自己的基线独立记账。
+    any_increase_sent = False
 
     if member_count is None:
         print("[人数] 本轮没有拿到总人数（邀请可能已失效），跳过人数判断。")
-    elif old_member is None:
-        # 第一次运行（或升级后第一次拿到人数）：只记录基线，不发通知。
-        state["notified_member_count"] = member_count
-        state["notified_presence_count"] = presence_count
-        state["last_member_notify_at"] = None
-        print(f"[人数] 首次记录人数基线：{counts_line(member_count, presence_count)}（不发送通知）")
-    elif member_count < old_member:
-        # 人数减少 = 被踢/退出，不推送，直接把基线更新为更小的值。
-        print(
-            f"[人数] 总人数减少：{old_member:,} → {member_count:,}（{member_count - old_member:+,}），"
-            "不发送通知，更新基线。"
-        )
-        state["notified_member_count"] = member_count
-        state["notified_presence_count"] = presence_count
-    elif member_count > old_member:
-        delta = member_count - old_member
-        last_at = state.get("last_member_notify_at")
-        elapsed_minutes = None
-        if last_at:
-            try:
-                elapsed_minutes = (now - datetime.fromisoformat(last_at)).total_seconds() / 60.0
-            except ValueError:
-                elapsed_minutes = None
-        cooldown_ok = (
-            elapsed_minutes is None
-            or MEMBER_NOTIFY_INTERVAL_MINUTES <= 0
-            or elapsed_minutes >= MEMBER_NOTIFY_INTERVAL_MINUTES
-        )
-        if not cooldown_ok:
-            print(
-                f"[人数] 总人数增加了 +{delta:,}，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
-                f"（至少间隔 {MEMBER_NOTIFY_INTERVAL_MINUTES} 分钟），稍后合并通知。"
-            )
-        else:
-            beijing_now = now.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
-            lines = [
-                f"总人数：{old_member:,} → {member_count:,}（+{delta:,}）📈",
-                f"在线人数：{presence_count:,}" if presence_count is not None else "在线人数：暂时获取不到",
-                f"检测时间：{beijing_now}（北京时间）",
-                f"链接: https://discord.gg/{INVITE_CODE}",
-            ]
-            if not send_with_budget(f"📈 Elysian 人数增加了 +{delta:,}", "\n\n".join(lines)):
-                finish(state)
-                return
-            state["notified_member_count"] = member_count
-            state["notified_presence_count"] = presence_count
-            state["last_member_notify_at"] = now.isoformat()
     else:
-        print(f"[人数] 总人数没有变化（{member_count:,}），无需通知。")
+        # ---------- Discord Webhook（不限量渠道，优先，不占微信额度） ----------
+        if discord_on:
+            base = state.get("discord_member_count")
+            if base is None:
+                state["discord_member_count"] = member_count
+                print(f"[人数][Discord] 记录人数基线：{member_count:,}（不发送通知）")
+            elif member_count < base:
+                # 人数减少 = 有人被踢/退出，不代表开放，不通知，只把基线降下来。
+                print(f"[人数][Discord] 总人数减少：{base:,} → {member_count:,}（{member_count - base:+,}），不通知，更新基线。")
+                state["discord_member_count"] = member_count
+            elif member_count > base:
+                delta = member_count - base
+                if not cooldown_ok:
+                    print(f"[人数][Discord] 总人数增加了 +{delta:,}，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
+                          f"（冷却 {MEMBER_NOTIFY_INTERVAL_MINUTES} 分钟），稍后合并通知。")
+                else:
+                    title, content = build_increase_message(base, member_count, presence_count, now)
+                    if send_discord(title, content):
+                        state["discord_member_count"] = member_count
+                        any_increase_sent = True
+                    else:
+                        print("[人数][Discord] 发送失败，保留基线，下次检查会重试。")
+            else:
+                print(f"[人数][Discord] 总人数没有变化（{member_count:,}），无需通知。")
 
-    # 5. 心跳：每隔 HEARTBEAT_INTERVAL_HOURS 小时发一条「监控正常」通知，
-    #    优先级低于人数增加通知，只使用当天剩余的额度。
+        # ---------- 微信 Server酱（保留原有渠道，受每天 5 条额度限制） ----------
+        if wechat_on:
+            base = state.get("notified_member_count")
+            if base is None:
+                state["notified_member_count"] = member_count
+                print(f"[人数][微信] 记录人数基线：{member_count:,}（不发送通知）")
+            elif member_count < base:
+                print(f"[人数][微信] 总人数减少：{base:,} → {member_count:,}（{member_count - base:+,}），不通知，更新基线。")
+                state["notified_member_count"] = member_count
+            elif member_count > base:
+                delta = member_count - base
+                if not cooldown_ok:
+                    print(f"[人数][微信] 总人数增加了 +{delta:,}，但距上次人数通知仅 {elapsed_minutes:.1f} 分钟"
+                          f"（冷却 {MEMBER_NOTIFY_INTERVAL_MINUTES} 分钟），稍后合并通知。")
+                elif not wechat_has_quota():
+                    print(f"[人数][微信] 总人数增加了 +{delta:,}，但今日微信额度已用完"
+                          f"（{sent_today()}/{DAILY_NOTIFY_LIMIT}），保留基线，留到下次补发。")
+                else:
+                    title, content = build_increase_message(base, member_count, presence_count, now)
+                    if send_serverchan(title, content):
+                        record_wechat_sent()
+                        state["notified_member_count"] = member_count
+                        any_increase_sent = True
+                    else:
+                        print("[人数][微信] 发送失败，保留基线，下次检查会重试。")
+            else:
+                print(f"[人数][微信] 总人数没有变化（{member_count:,}），无需通知。")
+
+        if any_increase_sent:
+            state["last_member_notify_at"] = now.isoformat()
+            state["notified_presence_count"] = presence_count
+
+    # 6. 心跳：每隔 HEARTBEAT_INTERVAL_HOURS 小时发一条「监控正常」通知，
+    #    优先级低于人数增加通知；微信只使用当天剩余的额度。
     if HEARTBEAT_INTERVAL_HOURS > 0:
         last_heartbeat = state.get("last_heartbeat")
         if last_heartbeat:
@@ -504,18 +594,29 @@ def main():
             hb_elapsed = HEARTBEAT_INTERVAL_HOURS  # 触发首次心跳
         if hb_elapsed >= HEARTBEAT_INTERVAL_HOURS:
             print("[心跳] 距上次心跳已满间隔，排队发送「监控正常」通知。")
-            content = (
+            hb_title = "✅ Elysian 监控正常运行中"
+            hb_content = (
                 "脚本运行正常。\n\n"
                 f"当前人数：{counts_line(member_count, presence_count)}\n\n"
                 f"（这是每 {HEARTBEAT_INTERVAL_HOURS:.0f} 小时一次的例行心跳，"
                 "用于确认监控还活着，无需理会）"
             )
-            if not send_with_budget("✅ Elysian 监控正常运行中", content):
-                finish(state)
-                return
-            state["last_heartbeat"] = now.isoformat()
+            hb_sent = False
+            if discord_on and send_discord(hb_title, hb_content):
+                hb_sent = True
+            if wechat_on:
+                if wechat_has_quota():
+                    if send_serverchan(hb_title, hb_content):
+                        record_wechat_sent()
+                        hb_sent = True
+                else:
+                    print(f"[心跳][微信] 今日微信额度已用完（{sent_today()}/{DAILY_NOTIFY_LIMIT}），本次心跳只走 Discord。")
+            if hb_sent:
+                state["last_heartbeat"] = now.isoformat()
+            else:
+                print("[心跳] 所有渠道均未发送成功，保留原心跳时间，下次检查重试。")
 
-    # 6. 保存最新状态（在 Actions 里会顺便提交并推送回仓库）。
+    # 7. 保存最新状态（在 Actions 里会顺便提交并推送回仓库）。
     finish(state)
 
 
