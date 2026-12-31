@@ -1,13 +1,8 @@
 {
-  "status": "open",
-  "open_since": "2026-12-30T06:33:32.562121+00:00",
-  "notified_open": true,
-  "last_remind_at": "2026-12-31T03:30:21.777054+00:00",
-  "last_heartbeat": "2026-12-30T09:03:27.439394+00:00",
   "notified_member_count": 169516,
   "notified_presence_count": 6009,
   "last_member_notify_at": null,
-  "pending_open_link": false,
+  "last_heartbeat": "2026-12-30T09:03:27.439394+00:00",
   "notify_day": null,
   "notify_day_sent": 0
 }
